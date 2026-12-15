@@ -485,7 +485,7 @@ const REPORT_HEADERS = ['Status (System)','Date Started (System)','Target Comple
 // Extra website columns placed after the formula block (BF onward), in this order.
 const EXTRA_HEADERS = ['Observer Emails', 'Product Change Log Link', 'Approver Decisions', 'Item Name (System)', 'QE In Charge (System)', 'QE Email (System)', 'Created In System',
     'Section (System)', 'Defect Severity', 'Section History', 'Report PDF Link', 'More Evidence Notes',
-    'Additional SKUs', 'Issue Test Report Link', 'Evidence Test Report Link', 'More Evidence Links', 'Observers Notified'];
+    'Additional SKUs', 'Issue Test Report Link', 'Evidence Test Report Link', 'More Evidence Links', 'Observers Notified', 'Reported By'];
 const SM_FIELDS = REPORT_HEADERS.concat(EXTRA_HEADERS);
 // System Master columns are found by their header (row 1), so the sheet can be laid out in any order.
 // Some fields have friendlier column names in the sheet than inside the website:
@@ -521,6 +521,9 @@ const SECTIONS = ['Open', 'In Progress', 'Completed', 'Stuck/Invalidate'];
 const INVALIDATE_PASSWORD = 'invalidateme';
 const EDITORS = ['aivan.tioco@rhinousainc.com', 'kevin.mariano@rhinousainc.com', 'bradley.gnesin@rhinousainc.com'];
 const ORG_DOMAIN = 'rhinousainc.com';
+// System admins (first two editors): emailed when anyone signs in or raises a new CAR.
+const ADMINS = EDITORS.slice(0, 2);
+const ADMIN_NAMES = 'Aivan and Kevin';
 // Type-ahead sources
 const SUPPLIER_SHEET = { id: '1tLhjjoD8a2Q613SrlZrHmcMcBKvrrFP93H6nuDdshVA', tab: "Supplier's Contact Infortion" };   // Supplier Name | Address | Contact | Email
 const SKU_SHEET = { id: '1ZUrFW3zYJlz_f6UFxIJmMKLa_EOy378f8YO9-njtctU', tab: 'IMPORTRANGE_MASTERDATA' };              // A SKU · D Description · F UPC
@@ -764,12 +767,106 @@ async function onGoogleConnected() {
     updateSidebarUser();
     showToast('👋', 'Welcome!');
     await syncFromCloud();
+    startLiveUpdates();
+    notifyAdminsOfLogin();
+}
+// Every sign-in is logged in the "Login Log" tab, and the admins get an email (once per person per day).
+async function notifyAdminsOfLogin() {
+    const email = myEmail();
+    if (!email || !gdriveToken) return;
+    const day = todayMDY(), key = 'qpe_login_' + email;
+    try { if (localStorage.getItem(key) === day) return; } catch (e) {}
+    const role = isAdmin() ? 'Admin' : isEditor() ? 'Editor' : 'Viewer';
+    const device = /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ? 'Mobile' : 'Desktop';
+    const name = currentUser?.name || email, when = nowStamp();
+    try {
+        await gdriveFetch(sheetsUrl(`/values/${a1('Login Log', 'A1')}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`), { method: 'POST', body: { values: [[when, email, name, role, device]] } });
+    } catch (e) { console.warn('Login Log not updated', e); }
+    const to = ADMINS.filter(a => a !== email);
+    if (to.length) {
+        const app = location.origin + location.pathname;
+        const tr = (k, v) => `<tr><td style="padding:3px 12px 3px 0;color:#6b7280">${k}</td><td style="font-weight:bold">${esc(v)}</td></tr>`;
+        const html = `<div style="font-family:Arial,sans-serif;max-width:560px;color:#111827">
+            <div style="height:4px;background:#44D62C"></div>
+            <h2 style="margin:16px 0 4px">New sign-in to the Product Escalation system</h2>
+            <div style="color:#6b7280;font-size:13px;margin-bottom:12px">Rhino USA · Product Escalation</div>
+            <table style="border-collapse:collapse;font-size:13px">${tr('Name', name)}${tr('Email', email)}${tr('Access', role)}${tr('When', when + ' · ' + device)}</table>
+            <p style="margin:20px 0"><a href="${esc(app)}" style="background:#44D62C;color:#000;font-weight:bold;text-decoration:none;padding:10px 18px;border-radius:8px;display:inline-block">Open the system</a></p>
+            <p style="font-size:12px;color:#6b7280">Every sign-in is also listed in the “Login Log” tab of the Master sheet.</p></div>`;
+        try { await gmailSend({ to, cc: [], subject: `QPE sign-in: ${name} (${role})`, html }); }
+        catch (e) { console.warn('Sign-in email not sent', e); }
+    }
+    try { localStorage.setItem(key, day); } catch (e) {}
+}
+
+// ── Live updates: re-check the System Master every few seconds and refresh when anything changed ──
+const LIVE_EVERY_MS = 3000;
+let livePauseUntil = 0;   // backs off for a minute if Google says we're reading too often
+let liveSig = null, liveTimer = null, livePolling = false, savingNow = false;
+function masterSignature(values) {
+    const out = {};
+    if (!values || !values.length) return out;
+    const head = values[0].map(h => String(h).trim());
+    const ap = head.indexOf('Approval Status'), by = head.indexOf('Decision By');
+    values.slice(1).forEach(r => {
+        const car = val(r[0]);
+        if (car) out[car] = { sig: JSON.stringify(r), approval: ap >= 0 ? val(r[ap]) : '', by: by >= 0 ? val(r[by]) : '' };
+    });
+    return out;
+}
+function startLiveUpdates() {
+    if (liveTimer) return;
+    liveTimer = setInterval(() => { if (document.visibilityState === 'visible') livePoll(); }, LIVE_EVERY_MS);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') livePoll(); });
+    window.addEventListener('focus', () => livePoll());
+}
+async function livePoll() {
+    if (livePolling || savingNow || !gdriveToken || !liveSig || Date.now() < livePauseUntil) return;
+    livePolling = true;
+    try {
+        const res = await gdriveFetch(sheetsUrl(`/values/${a1(TABS.master, 'A1:BZ')}`));
+        if (res.status === 429) { livePauseUntil = Date.now() + 60000; return; }
+        const j = await res.json();
+        if (!j.values) return;
+        const next = masterSignature(j.values);
+        const changed = Object.keys(next).filter(car => !liveSig[car] || liveSig[car].sig !== next[car].sig);
+        const removed = Object.keys(liveSig).filter(car => !next[car]);
+        if (!changed.length && !removed.length) return;
+        if (savingNow) return;
+        // Tell people about approval decisions made by someone else
+        changed.forEach(car => {
+            const was = liveSig[car] ? liveSig[car].approval : '', now = next[car].approval;
+            if (was === now || !['Approved', 'Rejected', 'Pending Approval'].includes(now)) return;
+            if (now !== 'Pending Approval' && String(next[car].by).toLowerCase().includes(myEmail())) return;   // my own decision
+            const rec = RECORDS.find(r => r.car === car);
+            const who = String(next[car].by || '').replace(/\s*\(.*\)$/, '');
+            const msg = now === 'Approved' ? `CAR ${car} was approved${who ? ' by ' + who : ''}.` : now === 'Rejected' ? `CAR ${car} was rejected${who ? ' by ' + who : ''}.` : `CAR ${car} was submitted for approval.`;
+            showToast(now === 'Approved' ? '✅' : now === 'Rejected' ? '✖' : '📨', msg + (rec && rec.name ? ` (${rec.name})` : ''), null, null, 8000);
+        });
+        const openCar = editor && editor.car;
+        const modal = document.getElementById('detail-modal'), top = modal ? modal.scrollTop : 0;
+        const pdfOpen = document.getElementById('pdf-popup').classList.contains('show');
+        await syncFromCloud();
+        if (openCar && editor && changed.includes(openCar) && !pdfOpen) {
+            if (editorDirty) {
+                showToast('🔄', `Someone else just updated CAR ${openCar}. Save or close to see the latest version.`, null, null, 10000);
+            } else {
+                const r = RECORDS.find(x => x.car === openCar);
+                if (r) { openDetail(r.idx); if (modal) modal.scrollTop = top; }
+            }
+        }
+    } catch (e) {
+        console.warn('Live update check failed', e);
+        if (/429|quota|rate/i.test(String(e && e.message))) livePauseUntil = Date.now() + 60000;
+    } finally {
+        livePolling = false;
+    }
 }
 function updateSidebarUser() {
     const n = document.getElementById('sidebar-username');
     const r = document.getElementById('sidebar-role');
     if (n && currentUser) n.textContent = currentUser.name || currentUser.email || '';
-    if (r) r.textContent = gdriveEnabled ? '✅ Connected' : '';
+    if (r) r.textContent = !gdriveEnabled ? '' : isAdmin() ? '🛡 Admin' : isEditor() ? '✏️ Editor' : '👁 Viewer';
 }
 function doLogout() {
     sessionStorage.removeItem(AUTH_KEY);
@@ -809,6 +906,7 @@ async function syncFromCloud() {
         (meta.sheets || []).forEach(sh => { SHEET_IDS[sh.properties.title] = sh.properties.sheetId; });
         SM_HEADER = ((json.valueRanges[0].values || [[]])[0] || []).map(val);
         const [master, actions, photos, occurrences] = json.valueRanges.map(v => rowsToObjects(v.values));
+        liveSig = masterSignature(json.valueRanges[0].values);
         RECORDS = buildRecords({ master, actions, photos, occurrences });
         await loadViewLog();
         renderMonitor();
@@ -939,7 +1037,7 @@ function driveViewLink(id) { return id && !String(id).startsWith('tmp_') ? `http
 function renderMonitor() {
     document.getElementById('monitor-loading').classList.add('hidden');
     document.getElementById('monitor-count-badge').textContent = RECORDS.length;
-    document.getElementById('new-car-btn').classList.toggle('hidden', !isEditor());
+    document.getElementById('new-car-btn').classList.toggle('hidden', !myEmail());
     applyRoleVisibility();
 
     // Summary tiles
@@ -1156,6 +1254,7 @@ let lastZoneSection = 'Issue';
 // ── Who can do what ───────────────────────────────────────────
 function myEmail() { return String(currentUser?.email || '').toLowerCase(); }
 function isEditor() { return EDITORS.includes(myEmail()); }
+function isAdmin() { return ADMINS.includes(myEmail()); }
 function isOrgEmail(e) { return new RegExp('^[^@\\s]+@' + ORG_DOMAIN.replace('.', '\\.') + '$', 'i').test(String(e || '').trim()); }
 function approvalStatus(rep) { return val(rep && rep['Approval Status']); }
 function edCanEdit() { return !!editor && isEditor() && approvalStatus(editor.report) !== 'Approved' && approvalStatus(editor.report) !== 'Pending Approval'; }  // Rejected → editable again
@@ -2406,54 +2505,91 @@ function newCarNo() {
     return String(n);
 }
 function openNewCar() {
-    if (!isEditor()) return;
-    const iso = toISO(todayMDY());
+    if (!myEmail()) return;
     const inp = (label, id, extra = '') => `<div><label class="d-label">${label}</label><input id="${id}" class="ed-input" ${extra}></div>`;
+    const ed = isEditor();
     document.getElementById('newcar-box').innerHTML = `
         <div style="height:4px;background:#44D62C"></div>
-        <div class="px-6 pt-5 pb-2"><div class="font-black text-lg">New CAR</div>
-            <div class="text-[11px] text-gray-500">You'll fill in the full report next.</div></div>
+        <div class="px-6 pt-5 pb-2"><div class="font-black text-lg">New Product Escalation</div>
+            <div class="text-[11px] text-gray-500">Give the first details. ${ADMIN_NAMES} are emailed as soon as you create it${ed ? ' — you can fill in the full report next' : ''}.</div></div>
         <div class="px-6 py-3 grid grid-cols-1 md:grid-cols-2 gap-3">
             <div class="md:col-span-2">${inp('Item / issue name *', 'nc-name', 'placeholder="e.g. TD-BGHD12-BLK: Faint logo marking"')}</div>
-            ${inp('QE in charge', 'nc-qe', `value="${esc(currentUser?.name || '')}"`)}
-            ${inp('QE email', 'nc-qe-email', `value="${esc(myEmail())}"`)}
-            <div><label class="d-label">Status</label><select id="nc-status" class="ed-input">${STATUS_OPTIONS.map(o => `<option>${esc(o)}</option>`).join('')}</select></div>
-            <div><label class="d-label">Encountered at</label><select id="nc-enc" class="ed-input"><option value="">— Select —</option>${ENCOUNTERED.map(o => `<option>${esc(o)}</option>`).join('')}</select></div>
-            ${inp('Date started', 'nc-start', `type="date" value="${iso}"`)}
-            ${inp('Target completion', 'nc-target', 'type="date"')}
+            <div><label class="d-label">SKU *</label><input id="nc-sku" class="ed-input" list="nc-sku-list" autocomplete="off" placeholder="Start typing a SKU…" oninput="ncSkuChanged()" onchange="ncSkuChanged()"><datalist id="nc-sku-list"></datalist></div>
+            <div><label class="d-label">Encountered at *</label><select id="nc-enc" class="ed-input"><option value="">— Select —</option>${ENCOUNTERED.map(o => `<option>${esc(o)}</option>`).join('')}</select></div>
+            <div class="md:col-span-2" id="nc-sku-info" style="font-size:11px;color:#6b7280;min-height:14px;margin-top:-6px"></div>
+            <div class="md:col-span-2"><label class="d-label">Description of the issue *</label><textarea id="nc-desc" class="ed-area" rows="4" placeholder="What is wrong, how many pcs, PO / lot number, where it was found…"></textarea></div>
+            ${ed ? inp('QE in charge', 'nc-qe', `value="${esc(currentUser?.name || '')}"`) + inp('QE email', 'nc-qe-email', `value="${esc(myEmail())}"`) : ''}
+            <div class="md:col-span-2 text-[11px] text-gray-500">Reported by <b class="text-gray-700">${esc(currentUser?.name || myEmail())}</b> · ${esc(todayMDY())}</div>
         </div>
         <div class="px-6 py-4 flex justify-end gap-2" style="border-top:1px solid #e5e7eb;background:#f9fafb">
             <button onclick="closeNewCar()" class="bg-white hover:bg-gray-50 border border-gray-300 text-gray-700 text-xs font-bold px-4 py-2 rounded-lg cursor-pointer">Cancel</button>
-            <button id="nc-create" onclick="createNewCar()" class="bg-pantone text-black text-xs font-black px-5 py-2 rounded-lg cursor-pointer hover:opacity-90 shadow">＋ Create CAR</button>
+            <button id="nc-create" onclick="createNewCar()" class="bg-pantone text-black text-xs font-black px-5 py-2 rounded-lg cursor-pointer hover:opacity-90 shadow">＋ Create ticket</button>
         </div>`;
     document.getElementById('newcar-modal').style.display = 'flex';
     setTimeout(() => document.getElementById('nc-name').focus(), 30);
+    loadLookups().then(L => {
+        const dl = document.getElementById('nc-sku-list');
+        if (dl) dl.innerHTML = L.skus.map(x => `<option value="${esc(x.sku)}">${esc(x.desc)}</option>`).join('');
+        ncSkuChanged();
+    });
+}
+function ncSkuChanged() {
+    const el = document.getElementById('nc-sku'), info = document.getElementById('nc-sku-info');
+    if (!el || !info) return;
+    const hit = LOOKUPS && LOOKUPS.skuMap[val(el.value).toUpperCase()];
+    info.innerHTML = hit ? `✓ ${esc(hit.desc)}${hit.upc ? ' · UPC ' + esc(hit.upc) : ''}` : (val(el.value) && LOOKUPS ? 'SKU not in the master list — it will be saved as typed.' : '');
 }
 function closeNewCar() { document.getElementById('newcar-modal').style.display = 'none'; }
 async function createNewCar() {
-    const g = id => val(document.getElementById(id).value);
-    const name = g('nc-name'), qeEmail = g('nc-qe-email').toLowerCase();
-    if (!name) { showToast('⚠️', 'Give the CAR a name.'); return; }
+    const g = id => { const el = document.getElementById(id); return el ? val(el.value) : ''; };
+    const name = g('nc-name'), sku = g('nc-sku').toUpperCase(), enc = g('nc-enc'), desc = g('nc-desc');
+    const miss = [!name && 'Item / issue name', !sku && 'SKU', !enc && 'Encountered at', !desc && 'Description of the issue'].filter(Boolean);
+    if (miss.length) { showToast('⚠️', 'Please fill in: ' + miss.join(', ') + '.'); return; }
+    const qeEmail = isEditor() ? g('nc-qe-email').toLowerCase() : '';
     if (qeEmail && !isOrgEmail(qeEmail)) { showToast('⚠️', `QE email must be an @${ORG_DOMAIN} account.`); return; }
+    const hit = LOOKUPS && LOOKUPS.skuMap[sku];
     const car = newCarNo();
     const btn = document.getElementById('nc-create'); btn.disabled = true; btn.textContent = 'Creating…';
     try {
         const rep = {
-            'Item Name (System)': name, 'QE In Charge (System)': g('nc-qe'), 'QE Email (System)': qeEmail, 'Created In System': nowStamp(),
-            'Status (System)': g('nc-status'), 'Date Started (System)': fromISO(g('nc-start')), 'Target Completion (System)': fromISO(g('nc-target')),
-            'Encountered At': g('nc-enc'), 'Report Date': todayMDY(), 'Item Link': location.origin + location.pathname + '#car=' + car,
+            'Item Name (System)': name, 'SKU': hit ? hit.sku : sku, 'Product Description': hit ? hit.desc : '', 'UPC': hit ? hit.upc : '',
+            'Issue Description': desc, 'Encountered At': enc,
+            'QE In Charge (System)': isEditor() ? g('nc-qe') : '', 'QE Email (System)': qeEmail,
+            'Reported By': meLabel(), 'Created In System': nowStamp(), 'Report Date': todayMDY(),
+            'Item Link': location.origin + location.pathname + '#car=' + car,
             'Last Updated': todayMDY(), 'Last Updated By': myEmail(),
         };
         await writeMasterRow(car, rep);
         closeNewCar();
-        showToast('✅', `CAR ${car} created — fill in the report and save.`);
+        showToast('✅', `CAR ${car} created — ${ADMIN_NAMES} are being notified.`);
         await syncFromCloud();
+        await sendNewCarEmail(car);
         const r = RECORDS.find(x => x.car === car);
         if (r) openDetail(r.idx);
     } catch (e) {
         console.error(e);
         showToast('⚠️', 'Could not create the CAR: ' + e.message, null, null, 12000);
-        btn.disabled = false; btn.textContent = '＋ Create CAR';
+        btn.disabled = false; btn.textContent = '＋ Create ticket';
+    }
+}
+// Email to the admins when anyone raises a new CAR.
+async function sendNewCarEmail(car) {
+    const rec = RECORDS.find(r => r.car === car);
+    if (!rec || !rec.report) return;
+    const rep = rec.report;
+    const to = ADMINS.slice(), cc = [myEmail()].filter(x => x && !to.includes(x));
+    const link = val(rep['Item Link']) || (location.origin + location.pathname + '#car=' + car);
+    const tr = (k, v) => `<tr><td style="padding:3px 12px 3px 0;color:#6b7280">${k}</td><td style="font-weight:bold">${v}</td></tr>`;
+    const body = `<p><b>${esc(currentUser?.name || myEmail())}</b> raised a new product escalation on ${esc(rep['Created In System'] || nowStamp())}.</p>`
+        + `<table style="border-collapse:collapse;font-size:13px;margin-bottom:8px">${tr('Encountered at', esc(rep['Encountered At'] || '—'))}${tr('Product', esc(rep['Product Description'] || '—') + (val(rep['UPC']) ? ' · UPC ' + esc(rep['UPC']) : ''))}</table>`
+        + quoteHtml('Description of the issue', rep['Issue Description'] || '—')
+        + `<p style="font-size:13px">Please assign a QE in charge and set the status and dates.</p>`;
+    try {
+        await gmailSend({ to, cc, subject: `New CAR raised: CAR ${car} — ${rec.name || ''}`, html: emailHtml(rec, rep, 'New product escalation ticket', body, link) });
+        showToast('📧', `${ADMIN_NAMES} were emailed about CAR ${car}.`);
+    } catch (e) {
+        console.error('New CAR email failed', e);
+        showToast('⚠️', `CAR ${car} was created, but the email to ${ADMIN_NAMES} could not be sent (${e.message}). Sign out and in again to allow sending email.`, null, null, 14000);
     }
 }
 // ── Sections: Open → In Progress (all 3 dates) → approval → Completed (only once approved). Right-click a row. ──
@@ -2722,6 +2858,8 @@ async function saveEditor(opts = {}) {
     // pick up emails typed in the approver/observer boxes but not yet entered
     document.querySelectorAll('input[data-people]').forEach(el => { if (val(el.value)) addPerson(el.dataset.people, el.value); });
     const ed = editor;
+    savingNow = true;
+    setTimeout(() => { savingNow = false; }, 60000);   // safety net
     const btn = document.getElementById('ed-save-btn') || { set textContent(v) {}, set disabled(v) {} };
     btn.disabled = true; btn.textContent = 'Saving…';
     setStatus('💾 Saving…', 'text-blue-400');
@@ -2798,7 +2936,9 @@ async function saveEditor(opts = {}) {
         await persistAutoSection(car);
         const r = RECORDS.find(x => x.car === car);
         if (r) openDetail(r.idx);
+        savingNow = false;
     } catch (e) {
+        savingNow = false;
         console.error(e);
         setStatus('❌ Save failed', 'text-red-400');
         showToast('⚠️', 'Save failed: ' + e.message, null, null, 12000);
