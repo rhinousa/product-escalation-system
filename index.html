@@ -485,7 +485,7 @@ const REPORT_HEADERS = ['Status (System)','Date Started (System)','Target Comple
 // Extra website columns placed after the formula block (BF onward), in this order.
 const EXTRA_HEADERS = ['Observer Emails', 'Product Change Log Link', 'Approver Decisions', 'Item Name (System)', 'QE In Charge (System)', 'QE Email (System)', 'Created In System',
     'Section (System)', 'Defect Severity', 'Section History', 'Report PDF Link', 'More Evidence Notes',
-    'Additional SKUs', 'Issue Test Report Link', 'Evidence Test Report Link', 'More Evidence Links', 'Observers Notified', 'Reported By'];
+    'Additional SKUs', 'Issue Test Report Link', 'Evidence Test Report Link', 'More Evidence Links', 'Observers Notified', 'Reported By', 'Escalation Type'];
 const SM_FIELDS = REPORT_HEADERS.concat(EXTRA_HEADERS);
 // System Master columns are found by their header (row 1), so the sheet can be laid out in any order.
 // Some fields have friendlier column names in the sheet than inside the website:
@@ -525,6 +525,8 @@ const ORG_DOMAIN = 'rhinousainc.com';
 const ADMINS = EDITORS.slice(0, 2);
 const ADMIN_NAMES = 'Aivan and Kevin';
 const ADMIN_FULL_NAMES = ['Aivan Tioco', 'Kevin Mariano'];
+const ESC_TYPES = ['Quality Issue only', 'Product Improvement / Change'];
+const isChangeType = t => /improvement|change/i.test(val(t));
 const CHANGE_LOG_BOARD = 'https://rhinousa.monday.com/boards/6706848059';   // Product Change Log
 // Type-ahead sources
 const SUPPLIER_SHEET = { id: '1tLhjjoD8a2Q613SrlZrHmcMcBKvrrFP93H6nuDdshVA', tab: "Supplier's Contact Infortion" };   // Supplier Name | Address | Contact | Email
@@ -2091,6 +2093,7 @@ function emailHtml(rec, rep, headline, bodyHtml, link) {
         <div style="color:#6b7280;font-size:13px;margin-bottom:12px">Rhino USA · Product Escalation</div>
         <table style="border-collapse:collapse;font-size:13px;margin-bottom:12px">
             ${row('CAR No.', esc(rec.car))}${row('Issue', esc(rec.name || '—'))}${row('Supplier', esc(rep['Supplier Name'] || rec.supplier || '—'))}${row('SKU', esc(rep['SKU'] || '—'))}
+            ${val(rep['Escalation Type']) ? row('Type', esc(rep['Escalation Type'])) : ''}
             ${val(rep['Defect Severity']) ? row('Defect severity', esc(rep['Defect Severity'])) : ''}
             ${row('QE in charge', esc(rec.qe || '—'))}${row(aps.length > 1 ? 'Approvers' : 'Approver', esc(aps.join(', ') || '—'))}${obs.length ? row('Observers', esc(obs.join(', '))) : ''}
             ${val(rep['Product Change Log Link']) ? row('Product Change Log', `<a href="${esc(rep['Product Change Log Link'])}">Open ticket</a>`) : ''}
@@ -2196,6 +2199,11 @@ async function recordView(car) {
 function viewersOf(car) {
     const t = s => { const d = parseDate(String(s).split(' ')[0]); return d ? d.getTime() + (/(\d+):(\d+)\s*(AM|PM)/i.test(s) ? (() => { const [, h, m, ap] = s.match(/(\d+):(\d+)\s*(AM|PM)/i); return ((+h % 12) + (/pm/i.test(ap) ? 12 : 0)) * 3600000 + (+m) * 60000; })() : 0) : 0; };
     return (VIEWS[car] || []).slice().sort((a, b) => t(b.last) - t(a.last));
+}
+function typePill(t) {
+    if (!val(t)) return '';
+    const ch = isChangeType(t);
+    return `<span class="text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wide" style="${ch ? 'background:#eff6ff;color:#1d4ed8;border:1px solid #93c5fd' : 'background:#fff7ed;color:#c2410c;border:1px solid #fdba74'}">${ch ? '🔧 Product change' : '⚠️ Quality issue'}</span>`;
 }
 function seenBadge(car) {
     const list = viewersOf(car);
@@ -2362,6 +2370,7 @@ function renderEditor(keepScroll = false) {
                     ${approvalPill(st)}
                     <span class="text-[9px] font-black text-gray-400 uppercase tracking-widest">${esc(ed.group)}</span>
                     ${overdue ? '<span class="text-[9px] font-black text-red-600 bg-red-50 border border-red-200 px-2 py-0.5 rounded-full uppercase tracking-widest">Overdue</span>' : ''}
+                    ${typePill(ed.report['Escalation Type'])}
                     ${seenBadge(ed.car)}
                     ${ed.isNew ? '<span class="text-[9px] font-black text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full uppercase tracking-widest">New report</span>' : ''}
                 </div>
@@ -2519,7 +2528,13 @@ function openNewCar() {
             <div><label class="d-label">Encountered at *</label><select id="nc-enc" class="ed-input"><option value="">— Select —</option>${ENCOUNTERED.map(o => `<option>${esc(o)}</option>`).join('')}</select></div>
             <div class="md:col-span-2" id="nc-sku-info" style="font-size:11px;color:#6b7280;min-height:14px;margin-top:-6px"></div>
             <div class="md:col-span-2"><label class="d-label">Description of the issue *</label><textarea id="nc-desc" class="ed-area" rows="4" placeholder="What is wrong, how many pcs, PO / lot number, where it was found…"></textarea></div>
-            <div class="md:col-span-2"><label class="d-label">Product Change Log ticket link *</label>
+            <div class="md:col-span-2"><label class="d-label">Type of escalation *</label>
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-2" id="nc-type-box">
+                    ${ESC_TYPES.map((t, i) => `<label class="nc-type" style="display:flex;gap:8px;align-items:flex-start;border:1px solid #e5e7eb;border-radius:10px;padding:9px 11px;cursor:pointer">
+                        <input type="radio" name="nc-type" value="${esc(t)}" onchange="ncTypeChanged()" style="margin-top:3px;accent-color:#44D62C">
+                        <span><b style="font-size:12.5px">${i ? '🔧' : '⚠️'} ${esc(t)}</b><br><span style="font-size:10.5px;color:#6b7280">${i ? 'The product needs to change — needs a Product Change Log ticket' : 'Defect / non-conformance — no product change needed'}</span></span></label>`).join('')}
+                </div></div>
+            <div class="md:col-span-2" id="nc-pcl-box" style="display:none"><label class="d-label">Product Change Log ticket link *</label>
                 <input id="nc-pcl" class="ed-input" placeholder="https://rhinousa.monday.com/boards/…/pulses/…">
                 <div style="margin-top:6px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:8px 10px;font-size:11px;color:#14532d;line-height:1.45">
                     📝 <b>Already have a Product Change Log ticket?</b> Paste its link above.<br>
@@ -2549,13 +2564,24 @@ function ncSkuChanged() {
     const hit = LOOKUPS && LOOKUPS.skuMap[val(el.value).toUpperCase()];
     info.innerHTML = hit ? `✓ ${esc(hit.desc)}${hit.upc ? ' · UPC ' + esc(hit.upc) : ''}` : (val(el.value) && LOOKUPS ? 'SKU not in the master list — it will be saved as typed.' : '');
 }
+function ncTypeChanged() {
+    const t = (document.querySelector('input[name="nc-type"]:checked') || {}).value || '';
+    document.querySelectorAll('.nc-type').forEach(l => {
+        const on = l.querySelector('input').checked;
+        l.style.borderColor = on ? '#44D62C' : '#e5e7eb'; l.style.background = on ? '#f0fdf4' : '#fff';
+    });
+    document.getElementById('nc-pcl-box').style.display = isChangeType(t) ? '' : 'none';
+    if (isChangeType(t)) setTimeout(() => document.getElementById('nc-pcl').focus(), 30);
+}
 function closeNewCar() { document.getElementById('newcar-modal').style.display = 'none'; }
 async function createNewCar() {
     const g = id => { const el = document.getElementById(id); return el ? val(el.value) : ''; };
-    const name = g('nc-name'), sku = g('nc-sku').toUpperCase(), enc = g('nc-enc'), desc = g('nc-desc'), pcl = g('nc-pcl');
-    const miss = [!name && 'Item / issue name', !sku && 'SKU', !enc && 'Encountered at', !desc && 'Description of the issue', !pcl && 'Product Change Log ticket link'].filter(Boolean);
+    const name = g('nc-name'), sku = g('nc-sku').toUpperCase(), enc = g('nc-enc'), desc = g('nc-desc');
+    const type = (document.querySelector('input[name="nc-type"]:checked') || {}).value || '';
+    const pcl = isChangeType(type) ? g('nc-pcl') : '';
+    const miss = [!name && 'Item / issue name', !sku && 'SKU', !enc && 'Encountered at', !desc && 'Description of the issue', !type && 'Type of escalation', isChangeType(type) && !pcl && 'Product Change Log ticket link'].filter(Boolean);
     if (miss.length) { showToast('⚠️', 'Please fill in: ' + miss.join(', ') + '.'); return; }
-    if (!/^https?:\/\/\S+$/i.test(pcl)) { showToast('⚠️', 'The Product Change Log link must be a full link starting with https://'); return; }
+    if (pcl && !/^https?:\/\/\S+$/i.test(pcl)) { showToast('⚠️', 'The Product Change Log link must be a full link starting with https://'); return; }
     const hit = LOOKUPS && LOOKUPS.skuMap[sku];
     const car = newCarNo();
     const btn = document.getElementById('nc-create'); btn.disabled = true; btn.textContent = 'Creating…';
@@ -2564,7 +2590,7 @@ async function createNewCar() {
             'Item Name (System)': name, 'SKU': hit ? hit.sku : sku, 'Product Description': hit ? hit.desc : '', 'UPC': hit ? hit.upc : '',
             'Issue Description': desc, 'Encountered At': enc,
             'QE In Charge (System)': ADMIN_FULL_NAMES.join(', '), 'QE Email (System)': ADMINS.join(', '),
-            'Product Change Log Link': pcl,
+            'Escalation Type': type, 'Product Change Log Link': pcl,
             'Reported By': meLabel(), 'Created In System': nowStamp(), 'Report Date': todayMDY(),
             'Item Link': location.origin + location.pathname + '#car=' + car,
             'Last Updated': todayMDY(), 'Last Updated By': myEmail(),
@@ -2591,7 +2617,7 @@ async function sendNewCarEmail(car) {
     const link = val(rep['Item Link']) || (location.origin + location.pathname + '#car=' + car);
     const tr = (k, v) => `<tr><td style="padding:3px 12px 3px 0;color:#6b7280">${k}</td><td style="font-weight:bold">${v}</td></tr>`;
     const body = `<p><b>${esc(currentUser?.name || myEmail())}</b> raised a new product escalation on ${esc(rep['Created In System'] || nowStamp())}.</p>`
-        + `<table style="border-collapse:collapse;font-size:13px;margin-bottom:8px">${tr('Encountered at', esc(rep['Encountered At'] || '—'))}${tr('Product', esc(rep['Product Description'] || '—') + (val(rep['UPC']) ? ' · UPC ' + esc(rep['UPC']) : ''))}</table>`
+        + `<table style="border-collapse:collapse;font-size:13px;margin-bottom:8px">${tr('Type', esc(rep['Escalation Type'] || '—'))}${tr('Encountered at', esc(rep['Encountered At'] || '—'))}${tr('Product', esc(rep['Product Description'] || '—') + (val(rep['UPC']) ? ' · UPC ' + esc(rep['UPC']) : ''))}</table>`
         + quoteHtml('Description of the issue', rep['Issue Description'] || '—')
         + `<p style="font-size:13px">QE in charge is set to ${esc(ADMIN_FULL_NAMES.join(' & '))} for now — please assign one of you, then set the status and dates.</p>`;
     try {
