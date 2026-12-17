@@ -524,6 +524,8 @@ const ORG_DOMAIN = 'rhinousainc.com';
 // System admins (first two editors): emailed when anyone signs in or raises a new CAR.
 const ADMINS = EDITORS.slice(0, 2);
 const ADMIN_NAMES = 'Aivan and Kevin';
+const ADMIN_FULL_NAMES = ['Aivan Tioco', 'Kevin Mariano'];
+const CHANGE_LOG_BOARD = 'https://rhinousa.monday.com/boards/6706848059';   // Product Change Log
 // Type-ahead sources
 const SUPPLIER_SHEET = { id: '1tLhjjoD8a2Q613SrlZrHmcMcBKvrrFP93H6nuDdshVA', tab: "Supplier's Contact Infortion" };   // Supplier Name | Address | Contact | Email
 const SKU_SHEET = { id: '1ZUrFW3zYJlz_f6UFxIJmMKLa_EOy378f8YO9-njtctU', tab: 'IMPORTRANGE_MASTERDATA' };              // A SKU · D Description · F UPC
@@ -1262,7 +1264,7 @@ function edCanAssign() {
     if (!editor) return false;
     const st = approvalStatus(editor.report);
     if (st === 'Approved' || st === 'Pending Approval') return false;
-    return isEditor() || (editor.qeEmail && editor.qeEmail.toLowerCase() === myEmail());
+    return isEditor() || emailList(editor.qeEmail).includes(myEmail());
 }
 function edIsApprover() {
     return !!editor && approvalStatus(editor.report) === 'Pending Approval' && waitingOn(editor.report).includes(myEmail());
@@ -1975,7 +1977,7 @@ function knownOrgPeople() {
     const m = {};
     const add = (email, name) => { email = val(email).toLowerCase(); if (isOrgEmail(email) && !m[email]) m[email] = val(name) || email; };
     EDITORS.forEach(e => add(e, ''));
-    RECORDS.forEach(r => { add(r.qeEmail, r.qe); if (r.report) [...approverList(r.report), ...observerList(r.report)].forEach(e => add(e, '')); });
+    RECORDS.forEach(r => { const qes = emailList(r.qeEmail); qes.forEach(e => add(e, qes.length === 1 ? r.qe : '')); if (r.report) [...approverList(r.report), ...observerList(r.report)].forEach(e => add(e, '')); });
     add(myEmail(), currentUser?.name);
     return Object.entries(m).map(([email, name]) => ({ email, name }));
 }
@@ -2117,19 +2119,19 @@ async function sendApprovalEmail(car) {
     if (!['Pending Approval', 'Approved', 'Rejected'].includes(st)) return;
     const key = st + '|' + (st === 'Pending Approval' ? val(rep['Submitted At']) : val(rep['Decision At']));
     const emailIn = x => (emailList(x)[0] || '');
-    const qe = val(rec.qeEmail).toLowerCase(), submitter = emailIn(rep['Submitted By']);
+    const qes = emailList(rec.qeEmail), submitter = emailIn(rep['Submitted By']);
     const aps = approverList(rep), obs = observerList(rep);
     const uniq = a => [...new Set(a.filter(Boolean))];
     const link = val(rep['Item Link']) || (location.origin + location.pathname + '#car=' + car);
     const title = `CAR ${car} — ${rec.name || ''}`;
     let to, cc, subject, headline, body;
     if (st === 'Pending Approval') {
-        to = uniq([...aps, ...obs]); cc = uniq([qe, submitter]).filter(x => !to.includes(x));
+        to = uniq([...aps, ...obs]); cc = uniq([...qes, submitter]).filter(x => !to.includes(x));
         subject = 'Approval needed: ' + title; headline = 'A product escalation needs your approval';
         body = `<p><b>${esc(String(rep['Submitted By']).replace(/\s*\(.*\)$/, ''))}</b> submitted this CAR for approval on ${esc(rep['Submitted At'])}.${aps.length > 1 ? ` All approvers (${esc(aps.join(', '))}) must approve.` : ''}${obs.length ? ' Observers are copied for information.' : ''}</p>`
             + (val(rep['Submission Notes']) ? quoteHtml('Notes from the QE', rep['Submission Notes']) : '');
     } else {
-        to = uniq([qe, submitter, ...aps, ...obs]); cc = [];
+        to = uniq([...qes, submitter, ...aps, ...obs]); cc = [];
         const by = esc(String(rep['Decision By']).replace(/\s*\(.*\)$/, ''));
         if (st === 'Rejected') {
             subject = 'Rejected — needs revision: ' + title; headline = 'Escalation report rejected';
@@ -2216,8 +2218,7 @@ async function sendObserverEmail(car, to) {
     const body = `<p><b>${esc(currentUser?.name || myEmail())}</b> added you as an <b>observer</b> on this CAR. No approval is needed from you — this is for your information.</p>`
         + (val(rep['Issue Description']) ? quoteHtml('Issue', rep['Issue Description']) : '')
         + (pdf ? `<p style="font-size:13px">📄 <a href="${esc(pdf)}">Open the formal report (PDF)</a></p>` : '');
-    const qe = val(rec.qeEmail).toLowerCase();
-    const cc = [...new Set([qe, myEmail()])].filter(x => x && !to.includes(x));
+    const cc = [...new Set([...emailList(rec.qeEmail), myEmail()])].filter(x => x && !to.includes(x));
     try {
         await gmailSend({ to, cc, subject: `FYI — CAR generated: CAR ${car} — ${rec.name || ''}`, html: emailHtml(rec, rep, 'You were added as an observer on a CAR', body, link) });
         showToast('📧', `Observer email sent to ${to.join(', ')}.`);
@@ -2511,14 +2512,23 @@ function openNewCar() {
     document.getElementById('newcar-box').innerHTML = `
         <div style="height:4px;background:#44D62C"></div>
         <div class="px-6 pt-5 pb-2"><div class="font-black text-lg">New Product Escalation</div>
-            <div class="text-[11px] text-gray-500">Give the first details. ${ADMIN_NAMES} are emailed as soon as you create it${ed ? ' — you can fill in the full report next' : ''}.</div></div>
+            <div class="text-[11px] text-gray-500">Give the first details. ${ADMIN_NAMES} are emailed as soon as you create it.</div></div>
         <div class="px-6 py-3 grid grid-cols-1 md:grid-cols-2 gap-3">
             <div class="md:col-span-2">${inp('Item / issue name *', 'nc-name', 'placeholder="e.g. TD-BGHD12-BLK: Faint logo marking"')}</div>
             <div><label class="d-label">SKU *</label><input id="nc-sku" class="ed-input" list="nc-sku-list" autocomplete="off" placeholder="Start typing a SKU…" oninput="ncSkuChanged()" onchange="ncSkuChanged()"><datalist id="nc-sku-list"></datalist></div>
             <div><label class="d-label">Encountered at *</label><select id="nc-enc" class="ed-input"><option value="">— Select —</option>${ENCOUNTERED.map(o => `<option>${esc(o)}</option>`).join('')}</select></div>
             <div class="md:col-span-2" id="nc-sku-info" style="font-size:11px;color:#6b7280;min-height:14px;margin-top:-6px"></div>
             <div class="md:col-span-2"><label class="d-label">Description of the issue *</label><textarea id="nc-desc" class="ed-area" rows="4" placeholder="What is wrong, how many pcs, PO / lot number, where it was found…"></textarea></div>
-            ${ed ? inp('QE in charge', 'nc-qe', `value="${esc(currentUser?.name || '')}"`) + inp('QE email', 'nc-qe-email', `value="${esc(myEmail())}"`) : ''}
+            <div class="md:col-span-2"><label class="d-label">Product Change Log ticket link *</label>
+                <input id="nc-pcl" class="ed-input" placeholder="https://rhinousa.monday.com/boards/…/pulses/…">
+                <div style="margin-top:6px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:8px 10px;font-size:11px;color:#14532d;line-height:1.45">
+                    📝 <b>Already have a Product Change Log ticket?</b> Paste its link above.<br>
+                    <b>No ticket yet?</b> <a href="${CHANGE_LOG_BOARD}" target="_blank" rel="noopener" style="color:#15803d;font-weight:700;text-decoration:underline">Open the Product Change Log ↗</a>, create the ticket there, then come back and paste its link here.
+                </div></div>
+            <div class="md:col-span-2"><label class="d-label">QE in charge</label>
+                <div class="ed-input ro" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:34px">
+                    ${ADMIN_FULL_NAMES.map(n => `<span style="background:#ecfdf5;border:1px solid #86efac;color:#15803d;border-radius:999px;padding:1px 10px;font-size:11px;font-weight:700">${esc(n)}</span>`).join('')}
+                    <span style="font-size:10.5px;color:#6b7280">· one of them will be assigned later</span></div></div>
             <div class="md:col-span-2 text-[11px] text-gray-500">Reported by <b class="text-gray-700">${esc(currentUser?.name || myEmail())}</b> · ${esc(todayMDY())}</div>
         </div>
         <div class="px-6 py-4 flex justify-end gap-2" style="border-top:1px solid #e5e7eb;background:#f9fafb">
@@ -2542,11 +2552,10 @@ function ncSkuChanged() {
 function closeNewCar() { document.getElementById('newcar-modal').style.display = 'none'; }
 async function createNewCar() {
     const g = id => { const el = document.getElementById(id); return el ? val(el.value) : ''; };
-    const name = g('nc-name'), sku = g('nc-sku').toUpperCase(), enc = g('nc-enc'), desc = g('nc-desc');
-    const miss = [!name && 'Item / issue name', !sku && 'SKU', !enc && 'Encountered at', !desc && 'Description of the issue'].filter(Boolean);
+    const name = g('nc-name'), sku = g('nc-sku').toUpperCase(), enc = g('nc-enc'), desc = g('nc-desc'), pcl = g('nc-pcl');
+    const miss = [!name && 'Item / issue name', !sku && 'SKU', !enc && 'Encountered at', !desc && 'Description of the issue', !pcl && 'Product Change Log ticket link'].filter(Boolean);
     if (miss.length) { showToast('⚠️', 'Please fill in: ' + miss.join(', ') + '.'); return; }
-    const qeEmail = isEditor() ? g('nc-qe-email').toLowerCase() : '';
-    if (qeEmail && !isOrgEmail(qeEmail)) { showToast('⚠️', `QE email must be an @${ORG_DOMAIN} account.`); return; }
+    if (!/^https?:\/\/\S+$/i.test(pcl)) { showToast('⚠️', 'The Product Change Log link must be a full link starting with https://'); return; }
     const hit = LOOKUPS && LOOKUPS.skuMap[sku];
     const car = newCarNo();
     const btn = document.getElementById('nc-create'); btn.disabled = true; btn.textContent = 'Creating…';
@@ -2554,7 +2563,8 @@ async function createNewCar() {
         const rep = {
             'Item Name (System)': name, 'SKU': hit ? hit.sku : sku, 'Product Description': hit ? hit.desc : '', 'UPC': hit ? hit.upc : '',
             'Issue Description': desc, 'Encountered At': enc,
-            'QE In Charge (System)': isEditor() ? g('nc-qe') : '', 'QE Email (System)': qeEmail,
+            'QE In Charge (System)': ADMIN_FULL_NAMES.join(', '), 'QE Email (System)': ADMINS.join(', '),
+            'Product Change Log Link': pcl,
             'Reported By': meLabel(), 'Created In System': nowStamp(), 'Report Date': todayMDY(),
             'Item Link': location.origin + location.pathname + '#car=' + car,
             'Last Updated': todayMDY(), 'Last Updated By': myEmail(),
@@ -2583,7 +2593,7 @@ async function sendNewCarEmail(car) {
     const body = `<p><b>${esc(currentUser?.name || myEmail())}</b> raised a new product escalation on ${esc(rep['Created In System'] || nowStamp())}.</p>`
         + `<table style="border-collapse:collapse;font-size:13px;margin-bottom:8px">${tr('Encountered at', esc(rep['Encountered At'] || '—'))}${tr('Product', esc(rep['Product Description'] || '—') + (val(rep['UPC']) ? ' · UPC ' + esc(rep['UPC']) : ''))}</table>`
         + quoteHtml('Description of the issue', rep['Issue Description'] || '—')
-        + `<p style="font-size:13px">Please assign a QE in charge and set the status and dates.</p>`;
+        + `<p style="font-size:13px">QE in charge is set to ${esc(ADMIN_FULL_NAMES.join(' & '))} for now — please assign one of you, then set the status and dates.</p>`;
     try {
         await gmailSend({ to, cc, subject: `New CAR raised: CAR ${car} — ${rec.name || ''}`, html: emailHtml(rec, rep, 'New product escalation ticket', body, link) });
         showToast('📧', `${ADMIN_NAMES} were emailed about CAR ${car}.`);
